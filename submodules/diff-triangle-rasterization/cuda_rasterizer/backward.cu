@@ -219,59 +219,23 @@
 		 return;
 	 }
 
-	 // Initialize loss accumulators for normals and offsets
+	 // Initialize loss accumulators for the 2D projected vertex positions.
+	 // Under the bubble path, dL_dnormals[cumsum + i] is repurposed to carry
+	 // the gradient on the 2D screen-space position of vertex i directly
+	 // (the render backward writes to it via signed-area barycentric partials).
+	 // No edge-function chain is needed — we feed straight into the existing
+	 // 2D→3D projection Jacobian below.
+	 //
+	 // dL_doffsets is not written under the bubble path and is ignored here.
 	 float loss_points_x[MAX_NB_POINTS] = {0.0f};
 	 float loss_points_y[MAX_NB_POINTS] = {0.0f};
- 
-	 
+
 	 for (int i = 0; i < 3; i++) {
-		float dL_dnormal_x = dL_dnormals[cumsum_for_triangle + i].x;
-		float dL_dnormal_y = dL_dnormals[cumsum_for_triangle + i].y;
-		float dL_doffset = dL_doffsets[cumsum_for_triangle + i];
-
-		float2 p1_conv = p_image[cumsum_for_triangle + i];
-		float2 p2_conv = p_image[cumsum_for_triangle + (i + 1) % 3];
-
-		// Calculate unnormalized normal components
-		float nx = p2_conv.y - p1_conv.y;
-		float ny = -(p2_conv.x - p1_conv.x);
-		float norm = __fsqrt_rn(nx * nx + ny * ny);
-		float inv_norm = 1.0f / norm;
-	
-		// Calculate normalized normal and offset
-		float2 normal = {nx * inv_norm, ny * inv_norm};
-		float offset = -(normal.x * p1_conv.x + normal.y * p1_conv.y);
-
-		if (normal.x * points_xy_image[idx].x + normal.y * points_xy_image[idx].y + offset > 0) {
-			dL_dnormal_x = -dL_dnormal_x;
-			dL_dnormal_y = -dL_dnormal_y;
-			dL_doffset = -dL_doffset;
-		}
-
-		// Add gradients from offset to normal gradients
-		dL_dnormal_x += (-p1_conv.x) * dL_doffset;
-		dL_dnormal_y += (-p1_conv.y) * dL_doffset;
-	
-		// Backprop through normalization
-		float norm_sq = norm * norm;
-		float inv_norm_cubed = 1.0f / (norm * norm_sq);
-		float dL_dnx = (dL_dnormal_x * ny * ny - dL_dnormal_y * nx * ny) * inv_norm_cubed;
-		float dL_dny = (-dL_dnormal_x * nx * ny + dL_dnormal_y * nx * nx) * inv_norm_cubed;
-	
-		// Compute gradients from unnormalized normal to points
-		float2 dL_dp1_conv = {dL_dny, -dL_dnx}; // From ny: p1_conv.x, from nx: p1_conv.y
-		float2 dL_dp2_conv = {-dL_dny, dL_dnx}; // From ny: p2_conv.x, from nx: p2_conv.y
-	
-		// Add gradients from offset to p1_conv
-		dL_dp1_conv.x += (-normal.x) * dL_doffset;
-		dL_dp1_conv.y += (-normal.y) * dL_doffset;
-
-		loss_points_x[indices[cumsum_for_triangle + i]] += dL_dp1_conv.x;
-    	loss_points_y[indices[cumsum_for_triangle + i]] += dL_dp1_conv.y;
-
-		loss_points_x[indices[cumsum_for_triangle + (i + 1) % 3]] += dL_dp2_conv.x;
-    	loss_points_y[indices[cumsum_for_triangle + (i + 1) % 3]] += dL_dp2_conv.y;
-	}
+		 // indices[] is the identity mapping under current preprocess (forward
+		 // sets indices[cumsum + i] = i), so direct indexing is valid.
+		 loss_points_x[i] = dL_dnormals[cumsum_for_triangle + i].x;
+		 loss_points_y[i] = dL_dnormals[cumsum_for_triangle + i].y;
+	 }
  
 
 	 float3 dL_ddepht = {0.0f, 0.0f, dL_dmean2D[idx].x};
@@ -591,37 +555,39 @@
  
 			 float4 con_o = collected_conic_opacity[j];
 			 float normal[3] = {con_o.x, con_o.y, con_o.z};
-			 float2 phi_center_min = collected_phi_center[j];
-			 float distances[MAX_NB_POINTS];
 			 float sigma_pre = collected_sigma[j];
 			 float depth = collected_depths[j];
-			 float sum_exp = 0.0f;
-			 float max_val = -INFINITY;
-			 int base = j * MAX_NB_POINTS;
-			 bool outside = false;
 			 float c_d = collected_depths[j];
- 
-			 for (int k = 0; k < 3; k++) {
-				 // Compute the current distance
-				 float dist = (collected_normals[base + k].x * pixf.x
-						  + collected_normals[base + k].y * pixf.y
-						  + collected_offsets[base + k]);
-				
-				 if (dist > 0) {
-					outside = true;
-					break;
-				 }
- 
-				 distances[k] = dist;
-				 max_val = fmaxf(max_val, dist);
-			 }
 
-			 if (outside)
-				 continue;
- 
-			 float phi_x = max_val;
-			 float phi_final = phi_x * phi_center_min.x;
-			 float Cx = fmaxf(0.0f,  __powf(phi_final, sigma_pre));
+			 // -------------------------------------------------------------
+			 // DIRICHLET BUBBLE RECOMPUTE — Framing A (cubic, a=b=c=1).
+			 //
+			 // The forward does not cache (u,v,w) or bubble; the backward
+			 // recomputes them from the same shared-memory inputs the forward
+			 // read. `collected_normals` carries 2D projected vertices (see
+			 // forward.cu repurposing comment); `collected_phi_center[j].x`
+			 // carries inv_2area.
+			 // -------------------------------------------------------------
+			 int base = j * MAX_NB_POINTS;
+			 float2 A2D = collected_normals[base + 0];
+			 float2 B2D = collected_normals[base + 1];
+			 float2 C2D = collected_normals[base + 2];
+			 float  inv_2area = collected_phi_center[j].x;
+
+			 float u = ((B2D.x - pixf.x) * (C2D.y - pixf.y)
+			          - (B2D.y - pixf.y) * (C2D.x - pixf.x)) * inv_2area;
+			 float v = ((C2D.x - pixf.x) * (A2D.y - pixf.y)
+			          - (C2D.y - pixf.y) * (A2D.x - pixf.x)) * inv_2area;
+			 float w = 1.0f - u - v;
+
+			 if (u < 0.0f || v < 0.0f || w < 0.0f) continue;   // outside triangle
+
+			 constexpr float BUBBLE_EPS = 1e-8f;
+			 float bubble = 27.0f * u * v * w;
+			 if (bubble <= BUBBLE_EPS) continue;
+			 bubble = fminf(bubble, 1.0f);
+
+			 float Cx = __powf(bubble, sigma_pre);
  
 			 const float alpha = min(0.99f, con_o.w * Cx);
  
@@ -696,27 +662,83 @@
 			 dL_dz += alpha * T * dL_ddepth; 
 			 atomicAdd(&(dL_dmean2D[global_id].x), dL_dz);
  
-			 // Helpful reusable temporary variables
+			 // -------------------------------------------------------------
+			 // DIRICHLET BUBBLE BACKWARD — Framing A (cubic, a=b=c=1).
+			 //
+			 // Chain (log-space to avoid pow in the hot loop):
+			 //   dL/dCx          = opacity * dL/dalpha        (= dL_dC below)
+			 //   dL/dsigma       = dL/dCx * Cx * log(bubble)
+			 //   dL_dlog_bubble := dL/dCx * sigma * Cx
+			 //   dL/du           = dL_dlog_bubble / u   (a=1)
+			 //   dL/dv           = dL_dlog_bubble / v
+			 //   dL/dw           = dL_dlog_bubble / w
+			 //
+			 // Constraint w = 1 − u − v folds dL/dw into effective u, v grads:
+			 //   eff_dL_du = dL/du − dL/dw
+			 //   eff_dL_dv = dL/dv − dL/dw
+			 // then propagate through 2D signed-area barycentric partials to
+			 // the three 2D projected vertices (stored in dL_dnormals,
+			 // repurposed — see forward.cu). dL_doffsets is not written.
+			 // -------------------------------------------------------------
 			 const float dL_dC = con_o.w * dL_dalpha;
 
-			 if (phi_final > 0.0f) {
-				// derivative with respect to sigma
-				float dL_dsigma_value = dL_dC * Cx * __logf(phi_final);
-				atomicAdd(&dL_dsigma[global_id], dL_dsigma_value);
-			}
-			
-			// Calculate gradient w.r.t phi_x 
-			float dL_dphi_x = dL_dC * (sigma_pre / phi_x) * Cx;
- 
-			 #pragma unroll
-			 for (int k = 0; k < 3; k++) {
-				if (fabsf(distances[k] - max_val) < 1e-6f) {
-					float dL_dnormal_x = dL_dphi_x * pixf.x;
-					float dL_dnormal_y = dL_dphi_x * pixf.y;
-					atomicAdd(&(dL_dnormals[collected_cumsum_of_points_per_triangle[j] + k].x), dL_dnormal_x);
-					atomicAdd(&(dL_dnormals[collected_cumsum_of_points_per_triangle[j] + k].y), dL_dnormal_y);
-					atomicAdd(&(dL_doffsets[collected_cumsum_of_points_per_triangle[j] + k]), dL_dphi_x);
-				}
+			 // dL/dsigma — naturally zero at peak (log(1) = 0) and at bubble=0.
+			 if (bubble > 1e-8f && bubble < 1.0f) {
+				 float dL_dsigma_value = dL_dC * Cx * __logf(bubble);
+				 atomicAdd(&dL_dsigma[global_id], dL_dsigma_value);
+			 }
+
+			 // Bary gate: need all bary coords strictly positive so 1/u, 1/v,
+			 // 1/w are numerically safe. Near-edge hits (u→0) get zero vertex
+			 // gradient — a known limitation of the Dirichlet bubble's
+			 // boundary behaviour compared to Triangle Splatting's SDF-ratio
+			 // window. See discussion notes.
+			 constexpr float BARY_EPS = 1e-6f;
+			 if (u > BARY_EPS && v > BARY_EPS && w > BARY_EPS) {
+				 float dL_dlog_bubble = dL_dC * sigma_pre * Cx;
+				 float dL_du = dL_dlog_bubble / u;
+				 float dL_dv = dL_dlog_bubble / v;
+				 float dL_dw = dL_dlog_bubble / w;
+
+				 float eff_dL_du = dL_du - dL_dw;
+				 float eff_dL_dv = dL_dv - dL_dw;
+
+				 // Partials of D (signed 2·area) w.r.t. each 2D vertex:
+				 //   D = (B.x − A.x)(C.y − A.y) − (B.y − A.y)(C.x − A.x)
+				 float2 dD_dA = { B2D.y - C2D.y, C2D.x - B2D.x };
+				 float2 dD_dB = { C2D.y - A2D.y, A2D.x - C2D.x };
+				 float2 dD_dC = { A2D.y - B2D.y, B2D.x - A2D.x };
+
+				 // Partials of Nu = (B−P)×(C−P): A doesn't appear.
+				 float2 dNu_dB = { C2D.y - pixf.y, pixf.x - C2D.x };
+				 float2 dNu_dC = { pixf.y - B2D.y, B2D.x - pixf.x };
+
+				 // Partials of Nv = (C−P)×(A−P): B doesn't appear.
+				 float2 dNv_dA = { pixf.y - C2D.y, C2D.x - pixf.x };
+				 float2 dNv_dC = { A2D.y - pixf.y, pixf.x - A2D.x };
+
+				 // ∂u/∂X = (∂Nu/∂X − u·∂D/∂X) · inv_2area
+				 // ∂v/∂X = (∂Nv/∂X − v·∂D/∂X) · inv_2area
+				 float2 dL_dA_vert = {
+					 (eff_dL_du * (           - u * dD_dA.x) + eff_dL_dv * (dNv_dA.x - v * dD_dA.x)) * inv_2area,
+					 (eff_dL_du * (           - u * dD_dA.y) + eff_dL_dv * (dNv_dA.y - v * dD_dA.y)) * inv_2area
+				 };
+				 float2 dL_dB_vert = {
+					 (eff_dL_du * (dNu_dB.x - u * dD_dB.x) + eff_dL_dv * (           - v * dD_dB.x)) * inv_2area,
+					 (eff_dL_du * (dNu_dB.y - u * dD_dB.y) + eff_dL_dv * (           - v * dD_dB.y)) * inv_2area
+				 };
+				 float2 dL_dC_vert = {
+					 (eff_dL_du * (dNu_dC.x - u * dD_dC.x) + eff_dL_dv * (dNv_dC.x - v * dD_dC.x)) * inv_2area,
+					 (eff_dL_du * (dNu_dC.y - u * dD_dC.y) + eff_dL_dv * (dNv_dC.y - v * dD_dC.y)) * inv_2area
+				 };
+
+				 int cumsum = collected_cumsum_of_points_per_triangle[j];
+				 atomicAdd(&(dL_dnormals[cumsum + 0].x), dL_dA_vert.x);
+				 atomicAdd(&(dL_dnormals[cumsum + 0].y), dL_dA_vert.y);
+				 atomicAdd(&(dL_dnormals[cumsum + 1].x), dL_dB_vert.x);
+				 atomicAdd(&(dL_dnormals[cumsum + 1].y), dL_dB_vert.y);
+				 atomicAdd(&(dL_dnormals[cumsum + 2].x), dL_dC_vert.x);
+				 atomicAdd(&(dL_dnormals[cumsum + 2].y), dL_dC_vert.y);
 			 }
  
 			 // Update gradients w.r.t. opacity of the Triangle

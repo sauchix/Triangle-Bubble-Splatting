@@ -268,136 +268,133 @@
 	incenter.x = (a * A1.x + b * B1.x + c * C1.x) / sum;
 	incenter.y = (a * A1.y + b * B1.y + c * C1.y) / sum;
  
-	 float max_distance_off = 0.0f;
-	 int counter = 0;
-	 float max_distance_x = 0.0f;
-	 float dist = 0.0f;
+	// =========================================================================
+	// ANISOTROPIC DIRICHLET BUBBLE — Framing A (cubic, (a,b,c) hardcoded to 1).
+	//
+	// The original SDF window used per-edge (normal, offset) plus the incenter
+	// SDF value to define the window, and a sigma-dependent inward offset of
+	// each edge to tighten the screen-space bbox.
+	//
+	// The Dirichlet bubble defines the window purely in barycentric space:
+	//     bubble(u,v,w) = Z * u^a * v^b * w^c       ( = 27*u*v*w for a=b=c=1 )
+	//     Cx            = bubble^sigma
+	// It is exactly zero on every edge, so the triangle's own screen-space AABB
+	// is the natural, always-correct bounding box — no sigma-dependent inward
+	// tightening is meaningful or necessary. See README/TODO for the tighter
+	// level-set bbox for large-sigma / anisotropic regimes (optimization only,
+	// not correctness).
+	//
+	// DATA LAYOUT REPURPOSING (local to forward.cu / backward.cu, API unchanged):
+	//   normals[cumsum + i] : now holds the 2D projected position of vertex i
+	//                         (was: inward edge normal). Same float2 layout.
+	//   offsets[cumsum + i] : zeroed, unused in the bubble path.
+	//   phi_center[idx].x   : now holds 1 / (2 * signed_area) of the projected
+	//                         triangle (was: 1 / phi_center_min SDF value).
+	//   phi_center[idx].y   : zeroed.
+	// The backward pass reuses dL_dnormals (float2 per vertex) to carry the
+	// 2D-vertex-position gradient, and feeds it into the existing 2D→3D
+	// projection Jacobian unchanged.
+	// =========================================================================
 
-	 float size = 0.0f;
- 
+	// Signed 2*area of the projected triangle. Sign matches the winding order
+	// of (A1, B1, C1); we keep the signed value so barycentric formulas that
+	// use signed sub-areas are sign-consistent.
+	float signed_2area = (B1.x - A1.x) * (C1.y - A1.y)
+	                   - (B1.y - A1.y) * (C1.x - A1.x);
 
-	 float ratio = stopping_influence / opacities[idx];
+	// Degenerate-sliver reject: if the projected triangle has near-zero area
+	// every pixel's barycentrics blow up. 1e-4 is a pixel-scale threshold
+	// (the rasterizer's subpixel ULP is around this).
+	if (fabsf(signed_2area) < 1e-4f) {
+		radii[idx] = 0;
+		tiles_touched[idx] = 0;
+		scaling[idx] = 0.0f;
+		return;
+	}
+	float inv_2area = 1.0f / signed_2area;
 
-	 float exponent = 1.0f / sigma[idx];
+	// Stash projected 2D vertices into the per-vertex `normals` buffer (repurposed).
+	// renderCUDA reads these into shared memory as `collected_normals` and uses
+	// them to compute per-pixel barycentrics.
+	normals[cumsum_for_triangle + 0] = A1;
+	normals[cumsum_for_triangle + 1] = B1;
+	normals[cumsum_for_triangle + 2] = C1;
 
-	 uint2 rect_min_triangle_test = { grid.x, grid.y };
-	 uint2 rect_max_triangle_test = { 0,       0       };
-	 
-	 float previous_offsets[MAX_NB_POINTS];
- 
-	 for (int i = 0; i < 3; i++) {
-		// Points forming the segment
-		float2 p1_conv = p_image[cumsum_for_triangle + i];
-		float2 p2_conv = p_image[cumsum_for_triangle + (i + 1) % 3];
- 
-		float nx = p2_conv.y - p1_conv.y;
-		float ny = -(p2_conv.x - p1_conv.x);
-		float norm = __fsqrt_rn(nx * nx + ny * ny);
-		float inv_norm = 1.0f / norm;
-	
-		// Calculate normalized normal and offset
-		float2 normal = {nx * inv_norm, ny * inv_norm};
+	// offsets[] is no longer semantically meaningful under the bubble window.
+	// Zero it so stale values can't leak into render or backward. (We keep the
+	// buffer allocated because the rasterizer infrastructure still passes it
+	// through; removing the allocation is a Framing-B cleanup.)
+	offsets[cumsum_for_triangle + 0] = 0.0f;
+	offsets[cumsum_for_triangle + 1] = 0.0f;
+	offsets[cumsum_for_triangle + 2] = 0.0f;
 
-		float offset = - (normal.x * p1_conv.x + normal.y * p1_conv.y);
-
-		dist = normal.x * incenter.x + normal.y * incenter.y + offset;
-
-		if (dist > 0) {
-			normal.x = -normal.x;
-			normal.y = -normal.y;
-			offset = -offset;
-			dist = -dist;
-		}	
-
-		if (size == 0){
-			size = dist * powf(ratio, exponent);
+	// dist: inradius-ish quantity used externally as `density_factor`. We keep
+	// computing it from edge half-planes for compatibility with downstream
+	// densification heuristics that consume `density_factor = -dist`.
+	// Note: the bubble path does NOT use `dist` to evaluate the window.
+	float dist = 0.0f;
+	{
+		float max_neg_dist = -INFINITY;
+		for (int i = 0; i < 3; i++) {
+			float2 p1c = p_image[cumsum_for_triangle + i];
+			float2 p2c = p_image[cumsum_for_triangle + (i + 1) % 3];
+			float  nx  =  p2c.y - p1c.y;
+			float  ny  = -(p2c.x - p1c.x);
+			float  inv_norm = 1.0f / __fsqrt_rn(nx * nx + ny * ny);
+			float2 n   = { nx * inv_norm, ny * inv_norm };
+			float  o   = -(n.x * p1c.x + n.y * p1c.y);
+			float  d   = n.x * incenter.x + n.y * incenter.y + o;
+			if (d > 0) d = -d;   // make inward distance negative
+			if (d > max_neg_dist) max_neg_dist = d;
 		}
-
-		normals[cumsum_for_triangle + i] = normal;
-		offsets[cumsum_for_triangle + i] = offset; 
-
-	
-		offset = offset / __fsqrt_rn(normal.x * normal.x + normal.y * normal.y);
-		offset -= size;
-		previous_offsets[i] = offset;
-
-		if (i != 0){
-			float2 previous_normal;
-			previous_normal.x = normals[cumsum_for_triangle + (i-1)].x;
-			previous_normal.y = normals[cumsum_for_triangle + (i-1)].y;
-
-			// Compute determinant
-			float det = normal.x * previous_normal.y - normal.y * previous_normal.x;
-
-			float intersect_x, intersect_y;
-			if (fabsf(det) < 1e-3) {
-				continue;
-			} else {
-				// Calculate intersection point
-				intersect_x = -1*(offset * previous_normal.y - previous_offsets[i-1] * normal.y) / det;
-				intersect_y = -1*(previous_offsets[i-1] * normal.x - offset * previous_normal.x) / det;
-
-				uint bx0 = min(grid.x, max(0, (uint)(intersect_x / BLOCK_X)));
-				uint by0 = min(grid.y, max(0, (uint)(intersect_y / BLOCK_Y)));
-				uint bx1 = min(grid.x, max(0, (uint)((intersect_x + BLOCK_X - 1) / BLOCK_X)));
-				uint by1 = min(grid.y, max(0, (uint)((intersect_y + BLOCK_Y - 1) / BLOCK_Y)));
-
-				rect_min_triangle_test.x = min(rect_min_triangle_test.x, bx0);
-				rect_min_triangle_test.y = min(rect_min_triangle_test.y, by0);
-				rect_max_triangle_test.x = max(rect_max_triangle_test.x, bx1);
-				rect_max_triangle_test.y = max(rect_max_triangle_test.y, by1);
-			}
-		}
-
-	 }
- 
-	   
-	 if (distance_points > 1600 or distance_points < 1 or dist > -1) {
-		 radii[idx] = 0;
-		 tiles_touched[idx] = 0;
-		 scaling[idx] = 0.0f;
-		 return;
-	 }
-
-	/*####################################################################################################
-	#### Calculations of the final distance 														     #
-	#####################################################################################################*/
-	float2 normal = normals[cumsum_for_triangle];
-	float offset_ = previous_offsets[0];
-  
-	float2 previous_normal = normals[cumsum_for_triangle+2];
-	float previous_offset = previous_offsets[2];
- 	float det = normal.x * previous_normal.y - normal.y * previous_normal.x;
-  
-	float intersect_x, intersect_y;
-	if (fabsf(det) > 1e-3) {
-		// Calculate intersection point
-		intersect_x = -1*(offset_ * previous_normal.y - previous_offset * normal.y) / det;
-		intersect_y = -1*(previous_offset * normal.x - offset_ * previous_normal.x) / det;
-		uint bx0 = min(grid.x, max(0, (uint)(intersect_x / BLOCK_X)));
-		uint by0 = min(grid.y, max(0, (uint)(intersect_y / BLOCK_Y)));
-		uint bx1 = min(grid.x, max(0, (uint)((intersect_x + BLOCK_X - 1) / BLOCK_X)));
-		uint by1 = min(grid.y, max(0, (uint)((intersect_y + BLOCK_Y - 1) / BLOCK_Y)));
-
-		rect_min_triangle_test.x = min(rect_min_triangle_test.x, bx0);
-		rect_min_triangle_test.y = min(rect_min_triangle_test.y, by0);
-		rect_max_triangle_test.x = max(rect_max_triangle_test.x, bx1);
-		rect_max_triangle_test.y = max(rect_max_triangle_test.y, by1);
+		dist = max_neg_dist;   // least-negative (nearest edge) signed distance at incenter
 	}
 
-	rect_max[idx] = rect_max_triangle_test;
-	rect_min[idx] = rect_min_triangle_test;
-
-
-	if ((rect_max_triangle_test.x - rect_min_triangle_test.x) * (rect_max_triangle_test.y - rect_min_triangle_test.y) == 0){
+	// Early reject: same gating heuristics as the original SDF path. `dist > -1`
+	// means the incenter is under 1 pixel from the nearest edge — degenerate.
+	if (distance_points > 1600 || distance_points < 1 || dist > -1.0f) {
 		radii[idx] = 0;
 		tiles_touched[idx] = 0;
 		scaling[idx] = 0.0f;
 		return;
 	}
 
-	float phi_center_min = dist;
-	float max_distance = ceil(distance_points);
+	// -------------------------------------------------------------------------
+	// Bounding box: screen-space AABB of the three projected vertices.
+	//
+	// This is the natural bbox for the Dirichlet bubble because
+	// bubble(u,v,w) = 0 identically on each edge (u=0, v=0, or w=0), so no
+	// pixel outside the triangle can ever contribute. The AABB is a superset
+	// of the triangle → always correct. Loose for sharp / anisotropic bubbles
+	// where contribution is concentrated near the peak; those pixels near the
+	// edges get rejected by the alpha < 1/255 check inside render anyway.
+	// -------------------------------------------------------------------------
+	float min_x = fminf(fminf(A1.x, B1.x), C1.x);
+	float max_x = fmaxf(fmaxf(A1.x, B1.x), C1.x);
+	float min_y = fminf(fminf(A1.y, B1.y), C1.y);
+	float max_y = fmaxf(fmaxf(A1.y, B1.y), C1.y);
+
+	uint2 rect_min_triangle_test = {
+		min(grid.x, (uint)max(0, (int)floorf(min_x / BLOCK_X))),
+		min(grid.y, (uint)max(0, (int)floorf(min_y / BLOCK_Y)))
+	};
+	uint2 rect_max_triangle_test = {
+		min(grid.x, (uint)max(0, (int)ceilf (max_x / BLOCK_X))),
+		min(grid.y, (uint)max(0, (int)ceilf (max_y / BLOCK_Y)))
+	};
+
+	rect_max[idx] = rect_max_triangle_test;
+	rect_min[idx] = rect_min_triangle_test;
+
+	if ((rect_max_triangle_test.x - rect_min_triangle_test.x) *
+	    (rect_max_triangle_test.y - rect_min_triangle_test.y) == 0) {
+		radii[idx] = 0;
+		tiles_touched[idx] = 0;
+		scaling[idx] = 0.0f;
+		return;
+	}
+
+	float max_distance = ceilf(distance_points);
 
 	 // We save the 2D Size in Image Space
 	 scaling[idx] = max_distance;
@@ -414,7 +411,10 @@
 	 }
 
 
-	 phi_center[idx] = {1.0f / phi_center_min, size};
+	 // phi_center repurposed under the bubble path:
+	 //   .x = 1 / (2 * signed_area) for per-pixel barycentric evaluation in render
+	 //   .y = unused (zeroed)
+	 phi_center[idx] = {inv_2area, 0.0f};
 	 depths[idx] = p_view_triangle.z; 
 	 radii[idx] = max_distance;
 	 points_xy_image[idx] = center_triangle_2D;
@@ -534,32 +534,50 @@
 			 int j_id = collected_id[j];
 			 float4 con_o = collected_conic_opacity[j];
 			 float normal[3] = {con_o.x, con_o.y, con_o.z};
-			 float2 phi_center_min = collected_phi_center[j];
 			 float sigma_pre = collected_sigma[j];
-			 float max_val = -INFINITY;
+
+			 // -------------------------------------------------------------
+			 // DIRICHLET BUBBLE WINDOW — Framing A (cubic, a=b=c=1, Z=27).
+			 //
+			 // `collected_normals[base + k]` carries the 2D projected vertex
+			 // position of vertex k (see preprocess comment block). We compute
+			 // barycentrics of the pixel directly from the three projected
+			 // vertices and the precomputed inv_2area stashed in phi_center.x.
+			 //
+			 // The inside-triangle test falls out of barycentrics for free:
+			 // any u, v, or w < 0 ⇒ pixel is outside ⇒ skip.
+			 // -------------------------------------------------------------
 			 int base = j * MAX_NB_POINTS;
-			 bool outside = false;
+			 float2 A2D = collected_normals[base + 0];
+			 float2 B2D = collected_normals[base + 1];
+			 float2 C2D = collected_normals[base + 2];
+			 float  inv_2area = collected_phi_center[j].x;
 
-			 for (int k = 0; k < 3; k++) {
-				 // Compute the current distance
-				 float dist = (collected_normals[base + k].x * pixf.x
-						  + collected_normals[base + k].y * pixf.y
-						  + collected_offsets[base + k]);
+			 // Barycentric coordinates via signed sub-triangle areas:
+			 //   u (weight at A) = signed_area(P, B, C) / signed_area(A, B, C)
+			 //   v (weight at B) = signed_area(A, P, C) / signed_area(A, B, C)
+			 //   w = 1 − u − v   (weight at C)
+			 // Sign of inv_2area matches signed_2area so all three bary coords
+			 // are positive inside the triangle regardless of winding order.
+			 float u = ((B2D.x - pixf.x) * (C2D.y - pixf.y)
+			          - (B2D.y - pixf.y) * (C2D.x - pixf.x)) * inv_2area;
+			 float v = ((C2D.x - pixf.x) * (A2D.y - pixf.y)
+			          - (C2D.y - pixf.y) * (A2D.x - pixf.x)) * inv_2area;
+			 float w = 1.0f - u - v;
 
-				 if (dist > 0) {
-					outside = true;
-					break;
-				 }
- 
-				 max_val = fmaxf(max_val, dist);
-			 }
+			 if (u < 0.0f || v < 0.0f || w < 0.0f) continue;   // outside triangle
 
-			 if (outside)
-				continue;
- 
-			 float phi_x = max_val;
-			 float phi_final = phi_x * phi_center_min.x;
-			 float Cx = fmaxf(0.0f,  __powf(phi_final, sigma_pre));
+			 // Anisotropic Dirichlet bubble with (a,b,c) = (1,1,1):
+			 //   bubble = 27 * u * v * w     (Z = 3^3 = 27, peak=1 at centroid)
+			 // Small-bary gate avoids log(0) in the backward chain (see backward.cu);
+			 // at exactly bubble==0 the triangle contributes nothing anyway.
+			 constexpr float BUBBLE_EPS = 1e-8f;
+			 float bubble = 27.0f * u * v * w;
+			 if (bubble <= BUBBLE_EPS) continue;
+			 bubble = fminf(bubble, 1.0f);   // clamp sub-ulp overshoot at the peak
+
+			 // Cx = bubble^sigma. sigma is the outer sharpness exponent.
+			 float Cx = __powf(bubble, sigma_pre);
 
  
 			 float alpha = min(0.99f, con_o.w * Cx); 
